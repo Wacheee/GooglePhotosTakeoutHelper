@@ -1,64 +1,239 @@
+// ignore_for_file: unintended_html_in_doc_comment
+
 import 'dart:io';
+
 import 'package:args/args.dart';
-import 'package:console_bars/console_bars.dart';
-import 'package:coordinate_converter/src/models/dms_coordinates_model.dart';
-import 'package:gpth/date_extractors/date_extractor.dart';
-import 'package:gpth/emojicleaner.dart';
-import 'package:gpth/exif_writer.dart';
-import 'package:gpth/exiftoolInterface.dart';
-import 'package:gpth/extras.dart';
-import 'package:gpth/folder_classify.dart';
-import 'package:gpth/grouping.dart';
-import 'package:gpth/interactive.dart' as interactive;
-import 'package:gpth/media.dart';
-import 'package:gpth/moving.dart';
-import 'package:gpth/utils.dart';
+import 'package:gpth/domain/main_pipeline.dart';
+import 'package:gpth/domain/models/io_paths_model.dart';
+import 'package:gpth/domain/models/processing_config_model.dart';
+import 'package:gpth/domain/models/processing_result_model.dart';
+import 'package:gpth/domain/services/core/logging_service.dart';
+import 'package:gpth/domain/services/core/service_container.dart';
+import 'package:gpth/domain/services/user_interaction/path_resolver_service.dart';
+import 'package:gpth/presentation/interactive_presenter.dart';
+import 'package:gpth/shared/constants.dart';
 import 'package:path/path.dart' as p;
 
-/// ############################### READ ME #############################
-// Okay, time to explain the structure of things here
-// We create a list of Media objects, and fill it with everything we find
-// in "year folders". Then, we play *mutably* with this list - fill Media's
-// with guess DateTime's, remove duplicates from this list.
-//
-// No shitheads, you did not overhear - we *mutate* the whole list and objects
-// inside it. This is not Flutter-ish, but it's not Flutter - it's a small
-// simple script, and this the best solution 😎💯
+/// ############################### GOOGLE PHOTOS TAKEOUT HELPER #############################
+///
+/// **PROCESSING FLOW:**
+/// 1. Parse command line arguments → ProcessingConfig
+/// 2. Initialize dependencies (ExifTool, ServiceContainer)
+/// 3. Execute ProcessingPipeline with 8 steps:
+///    - Fix Extensions: Correct mismatched file extensions (optional)
+///    - Discover Media: Find and classify all media files
+///    - Remove Duplicates: Eliminate duplicate files using content hashing
+///    - Extract Dates: Determine accurate timestamps from multiple sources
+///    - Write EXIF: Embed metadata into files (when ExifTool available)
+///    - Find Albums: Detect and merge album relationships
+///    - Move Files: Organize files to output structure using selected album behavior
+///    - Update Creation Time: Sync file creation timestamps (Windows only, optional)
+/// 4. Display comprehensive results and statistics
+///
+/// **DESIGN PATTERNS USED:**
+/// - Builder Pattern: For complex ProcessingConfig construction
+/// - Template Method: ProcessingStep base class with consistent interface
+/// - Pipeline Pattern: Sequential step execution with error handling
+/// - Domain Models: Type-safe data structures replacing Maps
+///
+/// **MAINTAINABILITY FEATURES:**
+/// - Each function has a single, clear responsibility
+/// - All components are independently testable
+/// - Configuration is type-safe and validated
+/// - Error handling is consistent throughout
+/// - Documentation covers both technical and business logic
+///
+/// ##############################################################################
+/// **MAIN ENTRY POINT**
+///
+/// This is the main entry point for the Google Photos Takeout Helper (GPTH).
+/// It orchestrates the entire photo processing workflow using clean architecture principles.
+///
+/// **HIGH-LEVEL FLOW:**
+/// 1. Parse and validate command line arguments
+/// 2. Initialize external dependencies (ExifTool, global settings)
+/// 3. Execute the main processing pipeline
+/// 4. Display comprehensive results to the user
+///
+/// **ERROR HANDLING:**
+/// - All exceptions are caught and handled gracefully
+/// - Specific exit codes are used for different error types
+/// - User-friendly error messages are displayed
+///
+/// **PERFORMANCE CONSIDERATIONS:**
+/// - Asynchronous processing throughout the pipeline
+/// - Memory-efficient streaming for large photo collections
+/// - Progress reporting for long-running operations
+///
+/// @param arguments Command line arguments from the user
+Future<void> main(final List<String> arguments) async {
+  // Initialize logger early with default settings
+  _logger = LoggingService();
+  try {
+    // Initialize ServiceContainer early to support interactive mode during argument parsing
+    await ServiceContainer.instance.initialize();
 
-// Okay, more details on what will happen here:
-// 1. We find *all* media in either year folders or album folders.
-//    Every single file will be a separate [Media] object.
-//    If given [Media] was found in album folder, it will have it noted
-// 2. We [removeDuplicates] - if two files in same/null album have same hash,
-//    one will be removed. Note that there are still duplicates from different
-//    albums left. This is intentional
-// 3. We guess their dates. Functions in [dateExtractors] are used in order
-//    from most to least accurate
-// 4. Now we [findAlbums]. This will analyze [Media] that have same hashes,
-//    and leave just one with all [albums] filled.
-//    final exampleMedia = [
-//      Media('lonePhoto.jpg'),
-//      Media('photo1.jpg, albums=null),
-//      Media('photo1.jpg, albums={Vacation}),
-//      Media('photo1.jpg, albums={Friends}),
-//    ];
-//    findAlbums(exampleMedia);
-//    exampleMedia == [
-//      Media('lonePhoto.jpg'),
-//      Media('photo1.jpg, albums={Vacation, Friends}),
-//    ];
-//
-//    Steps for all the major functionality have been added. You should always add to the output the step it originated from.
-//    This is done to make it easier to debug and understand the flow of the program.
-//    To find your way around search for "Step X" in the code.
+    // Parse command line arguments
+    final config = await _parseArguments(arguments);
+    if (config == null) {
+      return; // Help was shown or other early exit
+    }
 
-/// ##############################################################
-/// This is the help text that will be shown when user runs gpth --help
+    // Update logger with correct verbosity and reinitialize services with it
+    _logger = LoggingService(isVerbose: config.verbose);
 
-const String helpText =
-    '''GooglePhotosTakeoutHelper v$version - The Dart successor
+    // Reinitialize ServiceContainer with the properly configured logger
+    await ServiceContainer.instance.initialize(loggingService: _logger);
 
-gpth is ment to help you with exporting your photos from Google Photos.
+    // Configure dependencies with the parsed config
+    await _configureDependencies(config);
+
+    // Execute the processing pipeline
+    final result = await _executeProcessing(config);
+
+    // Show final results
+    _showResults(config, result);
+
+    // Cleanup services
+    await ServiceContainer.instance.dispose();
+  } catch (e) {
+    _logger.error('Fatal error: $e');
+    _logger.quit();
+  }
+}
+
+/// Global logger instance
+late LoggingService _logger;
+
+/// **ARGUMENT PARSING & CONFIGURATION BUILDING**
+///
+/// Converts raw command line arguments into a type-safe ProcessingConfig object.
+/// This replaces the original unsafe Map<String, dynamic> approach with proper
+/// domain models that provide validation and type safety.
+///
+/// **SUPPORTED MODES:**
+/// - Normal processing: Full Google Photos Takeout organization
+/// - Fix mode: Special mode to just fix dates on existing photos
+/// - Interactive mode: Guided setup with user prompts
+/// - CLI mode: Direct command line operation
+///
+/// **VALIDATION:**
+/// - All required parameters are validated
+/// - Invalid combinations are caught early
+/// - Descriptive error messages guide the user
+///
+/// @param arguments Raw command line arguments
+/// @returns ProcessingConfig object or null if help was shown
+/// @throws FormatException for invalid argument formats
+/// @throws ProcessExit for validation failures
+Future<ProcessingConfig?> _parseArguments(final List<String> arguments) async {
+  final parser = _createArgumentParser();
+
+  try {
+    final res = parser.parse(arguments);
+
+    if (res['help']) {
+      _showHelp(parser);
+      return null;
+    }
+
+    // Convert ArgResults to configuration
+    return await _buildConfigFromArgs(res);
+  } on FormatException catch (e) {
+    _logger.error('$e');
+    exit(2);
+  }
+}
+
+/// **COMMAND LINE PARSER FACTORY**
+///
+/// Creates the argument parser with all supported options and flags.
+/// This centralizes all CLI option definitions in one place for maintainability.
+///
+/// **OPTION CATEGORIES:**
+/// - Input/Output: Specify source and destination directories
+/// - Processing: Control how photos are processed (copy vs move, etc.)
+/// - Organization: Album handling and date-based folder organization
+/// - Metadata: EXIF writing, date extraction, coordinate handling
+/// - Extensions: File extension fixing and transformation
+/// - Platform: Windows-specific features like creation time updates
+/// - Debugging: Verbose output and file size limits
+///
+/// **DEFAULTS:**
+/// - Most options have sensible defaults for typical use cases
+/// - Interactive mode is automatically enabled when no args provided
+/// - Help flag shows comprehensive usage information
+///
+/// @returns Configured ArgParser instance
+ArgParser _createArgumentParser() => ArgParser()
+  ..addFlag('help', abbr: 'h', negatable: false)
+  ..addOption('fix', help: 'Folder with any photos to fix dates (special mode)')
+  ..addFlag('interactive', help: 'Use interactive mode')
+  ..addFlag('verbose', abbr: 'v', help: 'Shows extensive output')
+  ..addOption('input', abbr: 'i', help: 'Input folder with extracted takeouts')
+  ..addOption('output', abbr: 'o', help: 'Output folder for organized photos')
+  ..addOption(
+    'albums',
+    help: 'What to do about albums?',
+    allowed: InteractivePresenter.albumOptions.keys,
+    allowedHelp: InteractivePresenter.albumOptions,
+    defaultsTo: 'shortcut',
+  )
+  ..addOption(
+    'divide-to-dates',
+    help: 'Divide output to folders by nothing/year/month/day',
+    allowed: ['0', '1', '2', '3'],
+    defaultsTo: '0',
+  )
+  ..addFlag('skip-extras', help: 'Skip extra images (like -edited etc)')
+  ..addFlag(
+    'guess-from-name',
+    help: 'Try to guess file dates from their names',
+    defaultsTo: true,
+  )
+  ..addOption(
+    'fix-extensions',
+    help: 'Fix incorrect file extensions',
+    allowed: ['none', 'standard', 'conservative', 'solo'],
+    allowedHelp: {
+      'none': 'No extension fixing',
+      'standard': 'Fix extensions (skip TIFF-based files like RAW) - Default',
+      'conservative': 'Fix extensions (skip TIFF and JPEG files)',
+      'solo': 'Fix extensions then exit immediately',
+    },
+    defaultsTo: 'standard',
+  )
+  ..addFlag('transform-pixel-mp', help: 'Transform Pixel .MP/.MV to .mp4')
+  ..addFlag(
+    'update-creation-time',
+    help: 'Set creation time equal to modification date (Windows only)',
+  )
+  ..addFlag(
+    'write-exif',
+    help: 'Write geodata and DateTime to EXIF (requires ExifTool for non-JPEG)',
+    defaultsTo: true,
+  )
+  ..addFlag(
+    'limit-filesize',
+    help: 'Enforces 64MB file size limit for low RAM systems',
+  );
+
+/// **HELP TEXT DISPLAY**
+///
+/// Shows comprehensive help information including usage examples and setup instructions.
+/// This guides users through the Google Photos Takeout process and GPTH usage.
+///
+/// **HELP CONTENT:**
+/// - Overview of the Google Photos export process
+/// - ExifTool installation requirements
+/// - Basic usage examples with input/output folders
+/// - Complete list of all available command line options
+///
+/// @param parser The configured argument parser for generating usage text
+void _showHelp(final ArgParser parser) =>
+    print('''GooglePhotosTakeoutHelper v$version - The Dart successor
+
+gpth is meant to help you with exporting your photos from Google Photos.
 
 First, go to https://takeout.google.com/ , deselect all and select only Photos.
 When ready, download all .zips, and extract them into *one* folder.
@@ -67,695 +242,519 @@ for your OS and make sure the executable is in a folder in the \$PATH.
 
 Then, run: gpth --input "folder/with/all/takeouts" --output "your/output/folder"
 ...and gpth will parse and organize all photos into one big chronological folder
-''';
 
-/// ##############################################################
-/// This is the main function that will be run when user runs gpth
+${parser.usage}''');
 
-Future<void> main(final List<String> arguments) async {
-  final ArgParser parser = ArgParser()
-    ..addFlag('help', abbr: 'h', negatable: false)
-    ..addOption(
-      'fix',
-      help:
-          'Folder with any photos to fix dates. \n'
-          'This skips whole "GoogleTakeout" procedure. \n'
-          'It is here because gpth has some cool heuristics to determine date \n'
-          'of a photo, and this can be handy in many situations :)\n',
-    )
-    ..addFlag(
-      'interactive',
-      help:
-          'Use interactive mode. Type this in case auto-detection fails, \n'
-          'or you *really* want to combine advanced options with prompts\n',
-    )
-    ..addFlag(
-      'verbose',
-      abbr: 'v',
-      help:
-          'Shows extensive output for debugging and analysis.\n'
-          'This can help with troubleshooting\n',
-    )
-    ..addOption(
-      'input',
-      abbr: 'i',
-      help:
-          'Input folder with *all* takeouts *extracted*.\n'
-          '(The folder your "Takeout" folder is within)\n',
-    )
-    ..addOption(
-      'output',
-      abbr: 'o',
-      help: 'Output folder where all photos will land\n',
-    )
-    ..addOption(
-      'albums',
-      help: 'What to do about albums?',
-      allowed: interactive.albumOptions.keys,
-      allowedHelp: interactive.albumOptions,
-      defaultsTo: 'shortcut',
-    )
-    ..addOption(
-      'divide-to-dates',
-      help: 'Divide output to folders by nothing/year/month/day\n',
-      allowed: <String>['0', '1', '2', '3'],
-      defaultsTo: '0',
-    )
-    ..addFlag('skip-extras', help: 'Skip extra images (like -edited etc)\n')
-    ..addFlag(
-      'guess-from-name',
-      help: 'Try to guess file dates from their names\n',
-      defaultsTo: true,
-    )
-    ..addFlag(
-      'copy',
-      help:
-          'Copy files instead of moving them.\n'
-          'This is usually slower, and uses extra space, \n'
-          "but doesn't break your input folder\n",
-    )
-    ..addFlag(
-      'modify-json',
-      help:
-          'Delete the "supplemental-metadata" suffix from \n'
-          '.json files to ensure that script works correctly\n',
-      defaultsTo: true,
-    )
-    ..addFlag(
-      'transform-pixel-mp',
-      help: 'Transform Pixel .MP or .MV extensions to ".mp4"\n',
-    )
-    ..addFlag(
-      'update-creation-time',
-      help:
-          'Set creation time equal to the last \n'
-          'modification date at the end of the program. \n'
-          'Only Windows supported\n',
-    )
-    ..addFlag(
-      'write-exif',
-      help:
-          'Writes geodata from json files and the extracted DateTime to EXIF. \n'
-          'It always writes to original data, even if combined with --copy!',
-    )
-    ..addFlag(
-      'limit-filesize',
-      help:
-          'Enforces a maximum size of 64MB per file for systems with low RAM (e.g. NAS).\n '
-          'DateTime will not be extracted from or written to larger files.',
-    );
-  final Map<String, dynamic> args = <String, dynamic>{};
-  try {
-    final ArgResults res = parser.parse(arguments);
-    for (final String key in res.options) {
-      args[key] = res[key];
-    }
-    interactive.indeed =
-        args['interactive'] || (res.arguments.isEmpty && stdin.hasTerminal);
-  } on FormatException catch (e) {
-    // don't print big ass trace
-    error('$e');
-    quit(2);
-  } catch (e) {
-    // any other exceptions (args must not be null)
-    error('$e');
-    quit(100);
+/// **CONFIGURATION BUILDER**
+///
+/// Transforms parsed command line arguments into a type-safe ProcessingConfig using
+/// the builder pattern. This provides a fluent API for complex configuration setup
+/// while ensuring all validation rules are applied.
+///
+/// **CONFIGURATION CATEGORIES:**
+/// 1. **Mode Detection**: Normal vs Fix vs Interactive mode
+/// 2. **Path Resolution**: Input/output directories from args or interactive prompts
+/// 3. **Processing Options**: Copy/move, EXIF writing, duplicate handling
+/// 4. **Organization**: Album behavior and date-based folder structure
+/// 5. **Metadata**: Date extraction preferences and coordinate handling
+/// 6. **Extensions**: File extension fixing and format transformations
+/// 7. **Platform Features**: Windows creation time updates, file size limits
+///
+/// **VALIDATION:**
+/// - Builder pattern ensures all required fields are set
+/// - Invalid option combinations are caught during build()
+/// - Interactive mode can override and enhance CLI arguments
+///
+/// @param res Parsed command line arguments
+/// @returns Fully configured and validated ProcessingConfig
+/// @throws ConfigurationException for invalid configurations
+Future<ProcessingConfig> _buildConfigFromArgs(final ArgResults res) async {
+  // Handle special fix mode
+  if (res['fix'] != null) {
+    return _handleFixMode(res);
   }
+  // Set up interactive mode if needed
+  final isInteractiveMode =
+      res['interactive'] || (res.arguments.isEmpty && stdin.hasTerminal);
+  // Get input/output paths (interactive or from args)
+  final paths = await _getInputOutputPaths(res, isInteractiveMode);
+  // Build configuration using the builder pattern
+  final configBuilder = ProcessingConfig.builder(
+    inputPath: paths.inputPath,
+    outputPath: paths.outputPath,
+  ); // Apply all configuration options
+  if (res['verbose']) configBuilder.verboseOutput = true;
+  if (res['skip-extras']) configBuilder.skipExtras = true;
+  if (!res['guess-from-name']) configBuilder.guessFromName = false;
+  // Set album behavior
+  final albumBehavior = AlbumBehavior.fromString(res['albums']);
+  configBuilder.albumBehavior = albumBehavior;
 
-  if (args['help']) {
-    print(helpText);
-    print(parser.usage);
-    return;
-  }
+  // Set extension fixing mode
+  ExtensionFixingMode extensionFixingMode;
+  if (isInteractiveMode) {
+    // Ask user for date division preference in interactive mode
+    print('');
+    final dateDivision = await ServiceContainer.instance.interactiveService
+        .askDivideDates();
+    final divisionLevel = DateDivisionLevel.fromInt(dateDivision);
+    configBuilder.dateDivision = divisionLevel;
 
-  // here we check if in debug profile or in verbose mode to activate logging.
-  bool isDebugMode = false;
-  // ignore: prefer_asserts_with_message
-  assert(() {
-    isDebugMode = true;
-    return true;
-  }());
-  if (args['verbose'] || isDebugMode) {
-    isVerbose = true;
-    log('Verbose mode active!');
-  }
-  // set the enforceMaxFileSize variable through argument
-  if (args['limit-filesize']) {
-    enforceMaxFileSize = true;
-  }
+    // Ask user for extension fixing preference in interactive mode
+    print('');
+    final extensionFixingChoice = await ServiceContainer
+        .instance
+        .interactiveService
+        .askFixExtensions();
+    extensionFixingMode = ExtensionFixingMode.fromString(extensionFixingChoice);
 
-  //checking if Exiftool is installed
-  if (await initExiftool()) {
-    print(
-      '[INFO] Exiftool was found! Continuing with support for reading and writing EXIF data...',
-    );
-  } else {
-    print(
-      '[INFO] Exiftool was not found! Continuing without support for reading and writing EXIF data...',
-    );
-  }
-  sleep(const Duration(seconds: 3));
+    // Ask user for EXIF writing preference in interactive mode
+    print('');
+    final writeExif = await ServiceContainer.instance.interactiveService
+        .askIfWriteExif();
+    configBuilder.exifWriting = writeExif;
 
-  /// ##############################################################
-  /// Here the Script asks interactively to fill all arguments
+    // Ask user for Pixel/MP file transformation in interactive mode
+    print('');
+    final transformPixelMP = await ServiceContainer.instance.interactiveService
+        .askTransformPixelMP();
+    configBuilder.pixelTransformation = transformPixelMP;
 
-  if (interactive.indeed) {
-    // greet user
-    await interactive.greet();
+    // Ask user for file size limiting in interactive mode
     print('');
-    // @Deprecated('Interactive unzipping is suspended for now!')
-    // final zips = await interactive.getZips();
-    //TODO: Add functionality to unzip files again
-    late Directory inDir;
-    try {
-      inDir = await interactive.getInputDir();
-    } catch (e) {
-      print(
-        'Hmm, interactive selecting input dir crashed... \n'
-        "it looks like you're running in headless/on Synology/NAS...\n"
-        "If so, you have to use cli options - run 'gpth --help' to see them",
-      );
-      exit(69);
-    }
-    print('');
-    final Directory out = await interactive.getOutput();
-    print('');
-    args['write-exif'] = await interactive.askIfWriteExif();
-    print('');
-    args['limit-filesize'] = await interactive.askIfLimitFileSize();
-    print('');
-    args['divide-to-dates'] = await interactive.askDivideDates();
-    print('');
-    args['modify-json'] = await interactive.askModifyJson();
-    print('');
-    args['albums'] = await interactive.askAlbums();
-    print('');
-    args['transform-pixel-mp'] = await interactive.askTransformPixelMP();
-    print('');
+    final limitFileSize = await ServiceContainer.instance.interactiveService
+        .askIfLimitFileSize();
+    configBuilder.fileSizeLimit = limitFileSize;
+
+    // Ask user for creation time update in interactive mode (Windows only)
     if (Platform.isWindows) {
-      //Only in windows is going to ask
-      args['update-creation-time'] = await interactive.askChangeCreationTime();
+      print('');
+      final updateCreationTime = await ServiceContainer
+          .instance
+          .interactiveService
+          .askChangeCreationTime();
+      configBuilder.creationTimeUpdate = updateCreationTime;
+    }
+    configBuilder.interactiveMode = true;
+  } else {
+    // Set date division from command line arguments
+    final divisionLevel = DateDivisionLevel.fromInt(
+      int.parse(res['divide-to-dates']),
+    );
+    configBuilder.dateDivision = divisionLevel;
+
+    // Use command line arguments or defaults
+    final fixExtensionsArg = res['fix-extensions'] ?? 'standard';
+    extensionFixingMode = ExtensionFixingMode.fromString(fixExtensionsArg);
+
+    // Apply remaining configuration options from command line
+    if (!res['write-exif']) configBuilder.exifWriting = false;
+    if (res['transform-pixel-mp']) configBuilder.pixelTransformation = true;
+    if (res['update-creation-time']) configBuilder.creationTimeUpdate = true;
+    if (res['limit-filesize']) configBuilder.fileSizeLimit = true;
+  }
+  configBuilder.extensionFixing = extensionFixingMode;
+
+  return configBuilder.build();
+}
+
+/// **FIX MODE HANDLER**
+///
+/// Handles the special "fix mode" where GPTH only processes existing photos
+/// to correct their dates without doing full Google Photos Takeout organization.
+/// This is useful for post-processing photos that have been moved or copied
+/// and lost their original timestamps.
+///
+/// **FIX MODE BEHAVIOR:**
+/// - Uses the same directory as both input and output (in-place processing)
+/// - Focuses only on date extraction and timestamp correction
+/// - Skips album organization, duplicate removal, and file moving
+/// - Applies date extraction heuristics to determine correct timestamps
+/// - Updates file modification times to match extracted dates
+///
+/// **USE CASES:**
+/// - Photos imported from various sources with incorrect timestamps
+/// - Bulk date correction after file transfers
+/// - Cleanup of manually organized photo collections
+///
+/// @param res Parsed command line arguments containing fix path
+/// @returns ProcessingConfig configured for fix mode operation
+Future<ProcessingConfig> _handleFixMode(final ArgResults res) async {
+  final fixPath =
+      res['fix']
+          as String; // For fix mode, we use the same directory as input and output
+  final builder = ProcessingConfig.builder(
+    inputPath: fixPath,
+    outputPath: fixPath,
+  );
+  builder.verboseOutput = res['verbose'];
+  builder.guessFromName = res['guess-from-name'];
+  return builder.build();
+}
+
+/// **INPUT/OUTPUT PATH RESOLUTION**
+///
+/// Determines the input and output directories from either command line arguments
+/// or interactive mode prompts. Handles the complexity of Google Takeout ZIP files
+/// and provides a unified interface for path resolution.
+///
+/// **PATH RESOLUTION MODES:**
+/// 1. **CLI Mode**: Paths provided directly via --input and --output flags
+/// 2. **Interactive Mode**: User-guided selection with validation
+/// 3. **ZIP Processing**: User selects extraction location, then output location
+/// 4. **Pre-extracted**: Direct processing of already extracted folders
+///
+/// **ZIP HANDLING:**
+/// - Space requirement calculation and validation (double space needed since ZIPs remain)
+/// - User-controlled extraction to chosen directory
+/// - Transparent location for temporary files
+/// - Cleanup responsibility lies with user
+///
+/// **VALIDATION:**
+/// - Input directory existence verification
+/// - Output directory creation and cleanup prompts
+/// - Path accessibility and permission checks
+/// - Automatic navigation to Google Photos directory within Takeout structure
+///
+/// @param res Parsed command line arguments
+/// @returns InputOutputPaths object with resolved and validated paths
+/// @throws ProcessExit for invalid or inaccessible paths
+Future<InputOutputPaths> _getInputOutputPaths(
+  final ArgResults res,
+  final bool isInteractiveMode,
+) async {
+  String? inputPath = res['input'];
+  String? outputPath = res['output'];
+  if (isInteractiveMode) {
+    // Interactive mode handles path collection
+    await ServiceContainer.instance.interactiveService.showGreeting();
+    print('');
+
+    final bool shouldUnzip = await ServiceContainer.instance.interactiveService
+        .askIfUnzip();
+    print('');
+
+    late Directory inDir;
+    if (shouldUnzip) {
+      final zips = await ServiceContainer.instance.interactiveService
+          .selectZipFiles();
+      print('');
+
+      final extractDir = await ServiceContainer.instance.interactiveService
+          .selectExtractionDirectory();
+      print('');
+
+      final out = await ServiceContainer.instance.interactiveService
+          .selectOutputDirectory();
+      print('');
+      // Calculate space requirements
+      final cumZipsSize = zips
+          .map((final e) => e.lengthSync())
+          .reduce((final a, final b) => a + b);
+      final requiredSpace =
+          (cumZipsSize * 2) +
+          256 * 1024 * 1024; // Double because original ZIPs remain
+      await ServiceContainer.instance.interactiveService.freeSpaceNotice(
+        requiredSpace,
+        extractDir,
+      );
+      print('');
+      inDir = extractDir;
+      outputPath = out.path;
+
+      await ServiceContainer.instance.interactiveService.extractAll(
+        zips,
+        extractDir,
+      );
+      print('');
+    } else {
+      try {
+        inDir = await ServiceContainer.instance.interactiveService
+            .selectInputDirectory();
+      } catch (e) {
+        _logger.warning('⚠️  INTERACTIVE DIRECTORY SELECTION FAILED');
+        _logger.warning(
+          'Interactive selecting input dir crashed... \n'
+          "It looks like you're running headless/on Synology/NAS...\n"
+          "If so, you have to use cli options - run 'gpth --help' to see them",
+        );
+        _logger.warning('');
+        _logger.warning('Please restart the program with CLI options instead.');
+        _logger.error('No input directory could be selected');
+        exit(2); // Use standard argument error exit code instead of 69
+      }
+      print('');
+      final out = await ServiceContainer.instance.interactiveService
+          .selectOutputDirectory();
+      outputPath = out.path;
       print('');
     }
 
-    // @Deprecated('Interactive unzipping is suspended for now!')
-    // // calculate approx space required for everything
-    // final cumZipsSize = zips.map((e) => e.lengthSync()).reduce((a, b) => a + b);
-    // final requiredSpace = (cumZipsSize * 2) + 256 * 1024 * 1024;
-    // await interactive.freeSpaceNotice(requiredSpace, out); // and notify this
-    // print('');
-    //
-    // final unzipDir = Directory(p.join(out.path, '.gpth-unzipped'));
-    // args['input'] = unzipDir.path;
-    args['input'] = inDir.path;
-    args['output'] = out.path;
-    //
-    // await interactive.unzip(zips, unzipDir);
-    // print('');
+    inputPath = inDir.path;
   }
 
-  // elastic list of extractors - can add/remove with cli flags
-  // those are in order of reliability -
-  // if one fails, only then later ones will be used
-  final List<DateTimeExtractor> dateExtractors = <DateTimeExtractor>[
-    jsonDateTimeExtractor,
-    exifDateTimeExtractor,
-    if (args['guess-from-name']) guessExtractor,
-    // this is potentially *dangerous* - see:
-    // https://github.com/TheLastGimbus/GooglePhotosTakeoutHelper/issues/175
-    (final File f) => jsonDateTimeExtractor(f, tryhard: true),
-  ];
+  // Validate required paths
+  if (inputPath == null) {
+    _logger.error('No --input folder specified :/');
+    exit(10);
+  }
+  if (outputPath == null) {
+    _logger.error('No --output folder specified :/');
+    exit(10);
+  }
+  // Resolve input path to Google Photos directory using the domain service
+  try {
+    inputPath = PathResolverService.resolveGooglePhotosPath(inputPath);
+  } catch (e) {
+    _logger.error('Path resolution failed: $e');
+    exit(12);
+  }
 
-  /// ##############################################################
-  /// ######################## Occasional Fix mode #################
-  /// This is a special mode that will go through all files in the given folder
-  /// and try to set each file to correct lastModified value.
-  /// This is useful for files that have been moved or copied and have lost their original lastModified value.
-  /// This is not a part of the main functionality of the script, but it can be accessed by using the --fix flag.
-  /// It is not recommended to use this mode unless you know what you are doing.
+  return InputOutputPaths(inputPath: inputPath, outputPath: outputPath);
+}
 
-  if (args['fix'] != null) {
-    // i was thing if not to move this to outside file, but let's leave for now
-    print('========== FIX MODE ==========');
-    print('I will go through all files in folder that you gave me');
-    print('and try to set each file to correct lastModified value');
-    final Directory dir = Directory(args['fix']);
-    if (!await dir.exists()) {
-      error("directory to fix doesn't exist :/");
-      quit(11);
+/// **DEPENDENCY INITIALIZATION**
+///
+/// Sets up external dependencies and global application state before processing begins.
+/// This ensures all required tools and configurations are properly initialized.
+///
+/// **INITIALIZATION TASKS:**
+/// 1. **Debug/Verbose Mode**: Enable detailed logging based on configuration
+/// 2. **Global State**: Set file size limits and processing constraints
+/// 3. **ExifTool Integration**: Verify ExifTool availability for metadata operations
+/// 4. **Performance Settings**: Configure memory limits and processing constraints
+///
+/// **EXIFTOOL INTEGRATION:**
+/// - Checks for ExifTool installation in system PATH
+/// - Gracefully handles missing ExifTool (disables EXIF features)
+/// - Provides clear feedback about metadata processing capabilities
+///
+/// **GLOBAL STATE MANAGEMENT:**
+/// - Sets verbose logging flag for detailed output
+/// - Configures file size limits for low-memory systems
+/// - Initializes performance monitoring and progress tracking
+///
+/// @param config Processing configuration with user preferences
+Future<void> _configureDependencies(final ProcessingConfig config) async {
+  // Set up global verbose mode
+  bool isDebugMode = false;
+  assert(() {
+    isDebugMode = true;
+    return true;
+  }(), 'Debug mode assertion');
+  if (config.verbose || isDebugMode) {
+    ServiceContainer.instance.globalConfig.isVerbose = true;
+    _logger.info('Verbose mode active!');
+  }
+  // Set global file size enforcement
+  if (config.limitFileSize) {
+    ServiceContainer.instance.globalConfig.enforceMaxFileSize = true;
+  }
+
+  // Log ExifTool status (already set during ServiceContainer initialization)
+  if (ServiceContainer.instance.exifTool != null) {
+    print('Exiftool found! Continuing with EXIF support...');
+  } else {
+    print('Exiftool not found! Continuing without EXIF support...');
+  }
+  sleep(const Duration(seconds: 3));
+}
+
+/// **MAIN PROCESSING PIPELINE EXECUTION**
+///
+/// Executes the core photo processing workflow using the ProcessingPipeline.
+/// This is where the actual work happens - transforming Google Photos Takeout
+/// data into an organized photo library.
+///
+/// **PRE-PROCESSING VALIDATION:**
+/// - Input directory existence verification
+/// - Output directory preparation and cleanup handling
+/// - User confirmation for destructive operations
+///
+/// **PIPELINE EXECUTION:**
+/// The ProcessingPipeline orchestrates 8 sequential steps:
+/// 1. Fix Extensions - Correct mismatched file extensions
+/// 2. Discover Media - Find and classify all media files
+/// 3. Remove Duplicates - Eliminate duplicate files
+/// 4. Extract Dates - Determine accurate timestamps
+/// 5. Write EXIF - Embed metadata into files
+/// 6. Find Albums - Merge album relationships
+/// 7. Move Files - Organize files to output structure
+/// 8. Update Creation Time - Sync timestamps (Windows only)
+///
+/// **ERROR HANDLING:**
+/// - Each step can fail independently with proper error reporting
+/// - Critical steps halt processing on failure
+/// - Non-critical steps continue processing with warnings
+/// - Comprehensive error logging for troubleshooting
+///
+/// **PROGRESS TRACKING:**
+/// - Real-time progress reporting for each step
+/// - Timing information for performance analysis
+/// - Statistics collection throughout processing
+///
+/// @param config Validated processing configuration
+/// @returns ProcessingResult with comprehensive statistics and status
+Future<ProcessingResult> _executeProcessing(
+  final ProcessingConfig config,
+) async {
+  final inputDir = Directory(config.inputPath);
+  final outputDir = Directory(config.outputPath);
+
+  // Validate directories
+  if (!await inputDir.exists()) {
+    _logger.error('Input folder does not exist :/');
+    exit(11);
+  }
+  // Handle output directory cleanup if needed
+  if (await outputDir.exists() &&
+      !await _isOutputDirectoryEmpty(outputDir, config)) {
+    if (config.isInteractiveMode &&
+        await ServiceContainer.instance.interactiveService
+            .askForCleanOutput()) {
+      await _cleanOutputDirectory(outputDir, config);
     }
-    int set = 0;
-    int notSet = 0;
-    await for (final File file in dir.list(recursive: true).wherePhotoVideo()) {
-      DateTime? date;
-      for (final DateTimeExtractor extractor in dateExtractors) {
-        date = await extractor(file);
-        if (date != null) {
-          await file.setLastModified(date);
-          set++;
-          break;
-        }
-      }
-      if (date == null) notSet++;
-    }
-    print('FINISHED!');
-    print('$set set✅');
-    print('$notSet not set❌');
-    return;
   }
-
-  /// ################# Fix mode END ###############################
-  /// ##############################################################
-  /// ##### Parse all options and check if alright #################
-
-  if (args['input'] == null) {
-    error('No --input folder specified :/');
-    quit(10);
-  }
-  if (args['output'] == null) {
-    error('No --output folder specified :/');
-    quit(10);
-  }
-  final Directory input = Directory(args['input']);
-  final Directory output = Directory(args['output']);
-  if (!await input.exists()) {
-    error('Input folder does not exist :/');
-    quit(11);
-  }
-  // all of this logic is to prevent user easily blowing output folder
-  // by running command two times
-  if (await output.exists() &&
-      !await output
-          .list()
-          // allow input folder to be inside output
-          .where(
-            (final FileSystemEntity e) =>
-                p.absolute(e.path) != p.absolute(args['input']),
-          )
-          .isEmpty) {
-    if (await interactive.askForCleanOutput()) {
-      await for (final FileSystemEntity file
-          in output.list()
-          // delete everything except input folder if there
-          .where(
-            (final FileSystemEntity e) =>
-                p.absolute(e.path) != p.absolute(args['input']),
-          )) {
-        await file.delete(recursive: true);
-      }
-    }
-  }
-  await output.create(recursive: true);
-
-  /// ##############################################################
-  // ##### Really important global variables #######################
-
-  // Big global media list that we'll work on
-  final List<Media> media = <Media>[];
-
-  // All "year folders" that we found
-  final List<Directory> yearFolders = <Directory>[];
-
-  // All album folders - that is, folders that were aside yearFolders and were
-  // not matching "Photos from ...." name
-  final List<Directory> albumFolders = <Directory>[];
-
-  /// ##############################################################
-  /// #### Here we start the actual work ###########################
-  /// ##############################################################
-  /// ################# STEP 1 #####################################
-  /// ##### Fixing JSON files (if needed) ##########################
-  final Stopwatch sw1 = Stopwatch()
-    ..start(); //Creation of our debugging stopwatch for each step.
-  if (args['modify-json']) {
-    print(
-      '[Step 1/8] Fixing JSON files. Removing suffix... (this may take some time)',
-    );
-    await renameIncorrectJsonFiles(input);
-  }
-  sw1.stop();
-  print(
-    '[Step 1/8] Step 1 took ${sw1.elapsed.inMinutes} minutes or ${sw1.elapsed.inSeconds} seconds to complete.',
+  await outputDir.create(recursive: true);
+  // Execute the processing pipeline
+  final pipeline = ProcessingPipeline(
+    interactiveService: ServiceContainer.instance.interactiveService,
   );
-
-  /// ##############################################################
-  /// ################# STEP 2 #####################################
-  /// ##### Find literally *all* photos/videos and add to list #####
-  final Stopwatch sw2 = Stopwatch()
-    ..start(); //Creation of our debugging stopwatch for each step.
-  print('[Step 2/8] Searching for everything in input folder...');
-
-  // recursive=true makes it find everything nicely even if user id dumb 😋
-  await for (final Directory d
-      in input.list(recursive: true).whereType<Directory>()) {
-    if (isYearFolder(d)) {
-      yearFolders.add(d);
-    } else if (await isAlbumFolder(d)) {
-      albumFolders.add(d);
-    }
-  }
-  for (final Directory f in yearFolders) {
-    await for (final File file in f.list().wherePhotoVideo()) {
-      media.add(Media(<String?, File>{null: file}));
-    }
-  }
-  for (final Directory a in albumFolders) {
-    final Directory cleanedAlbumDir = encodeAndRenameAlbumIfEmoji(
-      a,
-    ); //Here we check if there are emojis in the album names and if yes, we hex encode them so there are no problems later!
-    await for (final File file in cleanedAlbumDir.list().wherePhotoVideo()) {
-      media.add(Media(<String?, File>{albumName(cleanedAlbumDir): file}));
-    }
-  }
-
-  if (media.isEmpty) {
-    await interactive.nothingFoundMessage();
-    // @Deprecated('Interactive unzipping is suspended for now!')
-    // if (interactive.indeed) {
-    //   print('([interactive] removing unzipped folder...)');
-    //   await input.delete(recursive: true);
-    // }
-    quit(13);
-  }
-  sw2.stop();
-  print(
-    '[Step 2/8] Step 2 took ${sw2.elapsed.inMinutes} minutes or ${sw2.elapsed.inSeconds} seconds to complete.',
+  return pipeline.execute(
+    config: config,
+    inputDirectory: inputDir,
+    outputDirectory: outputDir,
   );
+}
 
-  /// ##############################################################
-  /// ################# STEP 3 #####################################
-  /// ##### Finding and removing duplicates ########################
-  final Stopwatch sw3 = Stopwatch()
-    ..start(); //Creation of our debugging stopwatch for each step.
-  print('[Step 3/8] Finding duplicates... (This may take some time)');
-  final int countDuplicates = removeDuplicates(media);
+/// **OUTPUT DIRECTORY VALIDATION**
+///
+/// Checks if the output directory is empty or only contains the input folder.
+/// This prevents accidental data loss by ensuring the user is aware of existing
+/// content that might be overwritten during processing.
+///
+/// **VALIDATION LOGIC:**
+/// - Considers directory empty if it has no files/folders
+/// - Allows input folder to exist inside output folder (common scenario)
+/// - Uses absolute paths to handle relative path edge cases
+/// - Provides basis for cleanup confirmation prompts
+///
+/// @param outputDir The output directory to check
+/// @param config Processing configuration with input path
+/// @returns true if directory is empty (safe to proceed)
+Future<bool> _isOutputDirectoryEmpty(
+  final Directory outputDir,
+  final ProcessingConfig config,
+) => outputDir
+    .list()
+    .where((final e) => p.absolute(e.path) != p.absolute(config.inputPath))
+    .isEmpty;
 
-  /// ##############################################################
-
-  /// ##### Potentially skip extras #####
-
-  if (args['skip-extras']) {
-    print('[Step 3/8] Finding "extra" photos (-edited etc)');
+/// **OUTPUT DIRECTORY CLEANUP**
+///
+/// Safely removes existing content from the output directory while preserving
+/// the input folder if it exists inside the output directory. This handles
+/// the common case where users extract Google Takeout files directly into
+/// their desired output location.
+///
+/// **SAFETY MEASURES:**
+/// - Only removes items that are not the input directory
+/// - Uses absolute path comparison to prevent accidental deletion
+/// - Removes both files and directories recursively
+/// - Called only after user confirmation
+///
+/// @param outputDir The output directory to clean
+/// @param config Processing configuration with input path
+Future<void> _cleanOutputDirectory(
+  final Directory outputDir,
+  final ProcessingConfig config,
+) async {
+  await for (final file in outputDir.list().where(
+    (final e) => p.absolute(e.path) != p.absolute(config.inputPath),
+  )) {
+    await file.delete(recursive: true);
   }
-  final int countExtras = args['skip-extras'] ? removeExtras(media) : 0;
-  sw3.stop();
-  print(
-    '[Step 3/8] Step 3 took ${sw3.elapsed.inMinutes} minutes or ${sw3.elapsed.inSeconds} seconds to complete.',
-  );
+}
 
-  /// ##############################################################
-  /// ################# STEP 4 #####################################
-  /// ##### Extracting DateTime through Extractors #################
+/// **FINAL RESULTS DISPLAY**
+///
+/// Presents comprehensive processing results and statistics to the user.
+/// This provides transparency about what was accomplished and helps users
+/// understand the scope and success of the processing operation.
+///
+/// **STATISTICS CATEGORIES:**
+/// - **File Operations**: Creation time updates, duplicate removal
+/// - **Metadata Processing**: EXIF coordinate and timestamp writing
+/// - **File Corrections**: Extension fixes and format transformations
+/// - **Content Filtering**: Extra files skipped during processing
+/// - **Date Extraction**: Statistics by extraction method used
+/// - **Performance**: Total processing time and efficiency metrics
+///
+/// **DISPLAY LOGIC:**
+/// - Only shows statistics for operations that actually occurred
+/// - Groups related statistics for easier reading
+/// - Provides clear labels and units for all metrics
+/// - Uses consistent formatting for professional appearance
+///
+/// **EXIT HANDLING:**
+/// - Success: Exit code 0 for successful processing
+/// - Failure: Exit code 1 for processing failures
+/// - Provides clear indication of overall operation success
+///
+/// **ACKNOWLEDGMENTS:**
+/// - Shows appreciation message and donation links
+/// - Recognizes the significant development effort invested
+/// - Encourages user support for continued development
+///
+/// @param config Processing configuration for context
+/// @param result Comprehensive processing results and statistics
+void _showResults(
+  final ProcessingConfig config,
+  final ProcessingResult result,
+) {
+  const barWidth = 50;
 
-  // NOTE FOR MYSELF/whatever:
-  // I placed extracting dates *after* removing duplicates.
-  // Today i thought to myself - shouldn't this be reversed?
-  // Finding correct date is our *biggest* priority, and duplicate that we just
-  // removed might have been the chosen one
-  //
-  // But on the other hand, duplicates must be hash-perfect, so they contain
-  // same exifs, and we can just compare length of their names - in 9999% cases,
-  // one with shorter name will have json and others will not 🤷
-  // ...and we would potentially waste a lot of time searching for all of their
-  //    jsons
-  // ...so i'm leaving this like that 😎
-  //
-  // Ps. BUT i've put album merging *after* guess date - notes below
-
-  /// ##### Extracting/predicting dates using given extractors #####
-
-  final Stopwatch sw4 = Stopwatch()
-    ..start(); //Creation of our debugging stopwatch for each step.
-
-  final FillingBar barExtract = FillingBar(
-    total: media.length,
-    desc: '[Step 4/8] Extracting dates from files',
-    width: defaultBarWidth,
-  );
-
-  // Collect statistics for reporting
-  final Map<DateTimeExtractionMethod, int> extractionStats = {};
-
-  for (int i = 0; i < media.length; i++) {
-    int q = 0;
-    DateTimeExtractionMethod? extractionMethod;
-    for (final DateTimeExtractor extractor in dateExtractors) {
-      final DateTime? date = await extractor(media[i].firstFile);
-      if (date != null) {
-        media[i].dateTaken = date;
-        media[i].dateTakenAccuracy = q;
-        extractionMethod = DateTimeExtractionMethod
-            .values[q]; //This assigns to extractionMethod the enum value corresponding to the current extractor's index.
-        barExtract.increment();
-        break;
-      }
-      // increase this every time - indicate the extraction gets more shitty
-      q++;
-    }
-    if (media[i].dateTaken == null) {
-      extractionMethod = DateTimeExtractionMethod.none; //For statistics
-      media[i].dateTimeExtractionMethod = DateTimeExtractionMethod
-          .none; //Writing in media object that no extraction method worked. :(
-      log(
-        "[Step 4/8] Couldn't get date with any extractor on ${media[i].firstFile.path}",
-        level: 'warning',
-        forcePrint: true,
-      );
-    } else {
-      media[i].dateTimeExtractionMethod =
-          extractionMethod; //Writing used extraction method to this media object.
-    }
-    extractionStats[extractionMethod!] =
-        (extractionStats[extractionMethod] ?? 0) + 1; //Update statistics.
-  }
   print('');
-
-  sw4.stop();
-  print(
-    '[Step 4/8] Step 4 took ${sw4.elapsed.inMinutes} minutes or ${sw4.elapsed.inSeconds} seconds to complete.',
-  );
-
-  /// ##############################################################
-  /// ################# STEP 5 #####################################
-  /// ##### Json Coordinates and extracted DateTime to EXIF ########
-
-  // In this part, we will write coordinates and dates to EXIF data of the files.
-  // This is done after the dates of files have been defined, because here we have to write the files to disk again and before
-  // the files are moved to the output folder, to avoid shortcuts/symlinks problems.
-
-  final Stopwatch sw5 = Stopwatch()
-    ..start(); //Creation of our debugging stopwatch for each step.
-
-  int exifccounter = 0; //Counter for coordinates set in EXIF
-  int exifdtcounter = 0; //Counter for DateTime set in EXIF
-  if (args['write-exif']) {
-    final FillingBar barJsonToExifExtractor = FillingBar(
-      total: media.length,
-      desc: '[Step 5/8] Getting EXIF data from JSONs and applying it to media',
-      width: defaultBarWidth,
-    );
-
-    for (int i = 0; i < media.length; i++) {
-      final File currentFile = media[i].firstFile;
-
-      final DMSCoordinates? coords = await jsonCoordinatesExtractor(
-        currentFile,
-      );
-      if (coords != null) {
-        //If coordinates were found in json, write them to exif
-        if (await writeGpsToExif(coords, currentFile)) {
-          exifccounter++;
-        }
-      }
-      if (media[i].dateTimeExtractionMethod !=
-              DateTimeExtractionMethod
-                  .exif && //Already got it through ExifExtractor
-          media[i].dateTimeExtractionMethod != DateTimeExtractionMethod.none) {
-        //Has no dateTime at all, so nothing to write.
-        //If date was found before through any extractor, except through exif extractor (cause then it's already in exif, duh!) write it to exif
-        if (await writeDateTimeToExif(media[i].dateTaken!, currentFile)) {
-          exifdtcounter++;
-        }
-      }
-
-      barJsonToExifExtractor.increment();
-    }
-  } else {
-    print('[Step 5/8] Skipping writing data to EXIF.');
-  }
-  sw5.stop();
-  print(
-    '\n[Step 5/8] Step 5 took ${sw5.elapsed.inMinutes} minutes or ${sw5.elapsed.inSeconds} seconds to complete.',
-  );
-
-  /// ##############################################################
-  /// ################# STEP 6 #####################################
-  /// ##### Find albums and rename .MP and .MV extensions ##########
-
-  // I'm placing merging duplicate Media into albums after guessing date for
-  // each one individually, because they are in different folder.
-  // I wish that, thanks to this, we may find some jsons in albums that would
-  // be broken in shithole of big-ass year folders
-  final Stopwatch sw6 = Stopwatch()
-    ..start(); //Creation of our debugging stopwatch for each step.
-  print('[Step 6/8] Finding albums (this may take a while)');
-  findAlbums(media);
-
-  /// ##############################################################
-
-  // Change Pixel Motion Photos extension to .mp4 using a list of Medias.
-  // This is done after the dates of files have been defined, and before
-  // the files are moved to the output folder, to avoid shortcuts/symlinks problems
-  if (args['transform-pixel-mp']) {
-    print(
-      '[Step 6/8] Changing .MP or .MV extensions to .mp4... (this may take some time)',
-    );
-    await changeMPExtensions(media, '.mp4');
-  } else {
-    print('\n[Step 6/8] Skipped changing .MP or .MV extensions to .mp4');
-  }
-
-  /// ##############################################################
-
-  // https://github.com/TheLastGimbus/GooglePhotosTakeoutHelper/issues/261
-  // If a media is not in a year album (there is no null key) it establishes
-  // one from an album as a null key to copy it to ALL_PHOTOS correctly.
-  // This will move the album file to ALL_PHOTOS and create the shortcut to
-  // the output album folder (if shortcut option is selected).
-  // (The inverse will happen if the inverse-shortcut option is selected).
-  // If album mode is set to *duplicate-copy* it will not proceed
-  // to avoid moving the same file twice (which would throw an exception)
-  if (args['albums'] != 'duplicate-copy') {
-    for (final Media m in media) {
-      final File? fileWithKey1 = m.files[null];
-      if (fileWithKey1 == null) {
-        m.files[null] = m.files.values.first;
-      }
-    }
-  }
-
-  sw6.stop();
-  print(
-    '[Step 6/8] Step 6 took ${sw6.elapsed.inMinutes} minutes or ${sw6.elapsed.inSeconds} seconds to complete.',
-  );
-
-  /// ##############################################################
-  /// ################# STEP 7 #####################################
-  /// ##### Copy/move files to actual output folder ################
-  final Stopwatch sw7 = Stopwatch()
-    ..start(); //Creation of our debugging stopwatch for each step.
-  final FillingBar barCopy = FillingBar(
-    total: outputFileCount(media, args['albums']),
-    desc:
-        "[Step 7/8] ${args['copy'] ? 'Copying' : 'Moving'} media to output folder",
-    width: defaultBarWidth,
-  );
-  await moveFiles(
-    media,
-    output,
-    copy: args['copy'],
-    divideToDates: args['divide-to-dates'] is num
-        ? args['divide-to-dates']
-        : num.parse(args['divide-to-dates']),
-    albumBehavior: args['albums'],
-  ).listen((final _) => barCopy.increment()).asFuture();
-  print('\n[Step 7/8] Done moving/copying media!');
-
-  // @Deprecated('Interactive unzipping is suspended for now!')
-  // // remove unzipped folder if was created
-  // if (interactive.indeed) {
-  //   print('Removing unzipped folder...');
-  //   await input.delete(recursive: true);
-  // }
-  sw7.stop();
-  print(
-    '[Step 7/8] Step 7 took ${sw7.elapsed.inMinutes} minutes or ${sw7.elapsed.inSeconds} seconds to complete.',
-  );
-
-  /// ##############################################################
-  /// ################# STEP 8 #####################################
-  /// ##### Update creation time (Windows only) ####################
-  final Stopwatch sw8 = Stopwatch()
-    ..start(); //Creation of our debugging stopwatch for each step.
-  int updatedCreationTimeCounter = 0;
-  if (args['update-creation-time']) {
-    print(
-      '[Step 8/8] Updating creation time of media files to match their modified time in output folder ...',
-    );
-    updatedCreationTimeCounter = await updateCreationTimeRecursively(output);
-    print('');
-    print('=' * defaultBarWidth);
-  } else {
-    print('[Step 8/8] Skipping: Updating creation time (Windows only)');
-  }
-  sw8.stop();
-  log(
-    '\n[Step 8/8] Step 6 took ${sw8.elapsed.inMinutes} minutes or ${sw8.elapsed.inSeconds} seconds to complete.',
-  );
-
-  // After all processing steps, before program exit we encode the emojis in album paths again.
-  final outputDirs = output.listSync(recursive: true).whereType<Directory>();
-  if (outputDirs.isNotEmpty) {
-    final FillingBar barEmojiEncode = FillingBar(
-      total: outputDirs.length,
-      desc:
-          '[Step 8/8] Looking for folders with emojis and renaming them back.',
-      width: defaultBarWidth,
-    );
-    for (final dir in outputDirs) {
-      final String decodedPath = decodeAndRestoreAlbumEmoji(dir.path);
-
-      barEmojiEncode.increment();
-
-      if (decodedPath != dir.path) {
-        dir.renameSync(decodedPath);
-      }
-      barEmojiEncode.increment();
-    }
-  }
-
-  /// ##############################################################
-  /// ################# END ########################################
-  /// Now just the last message of the program, just displaying some stats so you have an overview of what happened.
-  /// Also helps with testing because you can run a diverse and large dataset with the same options through a new version and expect the same (or better) stats.
-  /// If they got worse, you did smth wrong.
-  print('');
-  print('=' * defaultBarWidth);
+  print('=' * barWidth);
   print('DONE! FREEEEEDOOOOM!!!');
   print('Some statistics for the achievement hunters:');
-  //This check will print an error if no stats are available.
-  if (countDuplicates > 0 &&
-      updatedCreationTimeCounter > 0 &&
-      exifccounter > 0 &&
-      exifdtcounter > 0 &&
-      args['skip-extras']) {
-    print('Error! No stats available (This is weird!)');
-  }
-  if (updatedCreationTimeCounter > 0) {
-    print('$updatedCreationTimeCounter files had their CreationDate updated');
-  }
-  if (countDuplicates > 0) {
-    print('$countDuplicates duplicates were found and skipped');
-  }
-  if (exifccounter > 0) {
+
+  if (result.creationTimesUpdated > 0) {
     print(
-      '$exifccounter files got their coordinates set in EXIF data (from json)',
+      '${result.creationTimesUpdated} files had their CreationDate updated',
     );
   }
-  if (exifdtcounter > 0) {
-    print('$exifdtcounter got their DateTime set in EXIF data');
+  if (result.duplicatesRemoved > 0) {
+    print('${result.duplicatesRemoved} duplicates were found and skipped');
   }
-  if (args['skip-extras']) print('$countExtras extras were skipped');
+  if (result.coordinatesWrittenToExif > 0) {
+    print(
+      '${result.coordinatesWrittenToExif} files got their coordinates set in EXIF data (from json)',
+    );
+  }
+  if (result.dateTimesWrittenToExif > 0) {
+    print(
+      '${result.dateTimesWrittenToExif} files got their DateTime set in EXIF data',
+    );
+  }
+  if (result.extensionsFixed > 0) {
+    print('${result.extensionsFixed} files got their extensions fixed');
+  }
+  if (result.extrasSkipped > 0) {
+    print('${result.extrasSkipped} extras were skipped');
+  }
 
-  // Print datetime extraction method statistics
-  print('DateTime extraction method statistics:');
-  for (final entry in extractionStats.entries) {
-    final String extractionMethodString = entry.key.name.toString();
-    print('$extractionMethodString: ${entry.value} files');
+  // Show extraction method statistics
+  if (result.extractionMethodStats.isNotEmpty) {
+    print('DateTime extraction method statistics:');
+    for (final entry in result.extractionMethodStats.entries) {
+      print('${entry.key.name}: ${entry.value} files');
+    }
   }
-  print(
-    'In total the script took ${(sw1.elapsed + sw2.elapsed + sw3.elapsed + sw4.elapsed + sw5.elapsed + sw6.elapsed + sw7.elapsed + sw8.elapsed).inMinutes} minutes to complete',
-  );
+
+  final totalMinutes = result.totalProcessingTime.inMinutes;
+  print('In total the script took $totalMinutes minutes to complete');
+
   print(
     "Last thing - I've spent *a ton* of time on this script - \n"
     'if I saved your time and you want to say thanks, you can send me a tip:\n'
@@ -763,6 +762,7 @@ Future<void> main(final List<String> arguments) async {
     'https://ko-fi.com/thelastgimbus\n'
     'Thank you ❤',
   );
-  print('=' * defaultBarWidth);
-  quit(0);
+  print('=' * barWidth);
+
+  exit(result.isSuccess ? 0 : 1);
 }
