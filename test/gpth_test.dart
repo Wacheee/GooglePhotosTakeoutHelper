@@ -225,6 +225,8 @@ AQACEQMRAD8AIcgXf//Z""";
     final dirs = [
       Directory('./Photos from 2025'),
       Directory('./Photos from 1969'),
+      Directory('./Photos de 2025'),
+      Directory('./Photos de 1969'),
       Directory('./Photos from vacation'),
       Directory('/tmp/very-random-omg'),
     ];
@@ -236,9 +238,11 @@ AQACEQMRAD8AIcgXf//Z""";
     test('is year/album folder', () async {
       expect(isYearFolder(dirs[0]), true);
       expect(isYearFolder(dirs[1]), true);
-      expect(isYearFolder(dirs[2]), false);
-      expect(await isAlbumFolder(dirs[2]), true);
-      expect(await isAlbumFolder(dirs[3]), false);
+      expect(isYearFolder(dirs[2]), true); // French locale
+      expect(isYearFolder(dirs[3]), true); // French locale
+      expect(isYearFolder(dirs[4]), false);
+      expect(await isAlbumFolder(dirs[4]), true);
+      expect(await isAlbumFolder(dirs[5]), false);
     });
     tearDownAll(() async {
       for (var d in dirs) {
